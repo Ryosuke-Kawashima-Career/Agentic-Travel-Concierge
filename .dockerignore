@@ -1,0 +1,16 @@
+node_modules
+dist
+server.js
+.git
+.gitignore
+.vscode
+.env
+.env.*
+!.env.example
+demo
+*.log
+bun.lock
+Dockerfile
+.dockerignore
+cloudbuild.yaml
+deploy.ps1

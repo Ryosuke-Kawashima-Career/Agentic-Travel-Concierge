@@ -1,0 +1,18 @@
+# Builds the container image with the Maps browser key baked into the frontend.
+# Used by deploy.ps1:  gcloud builds submit --config cloudbuild.yaml --substitutions=_IMAGE=...,_MAPS_KEY=...
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --build-arg
+      - VITE_GOOGLE_MAPS_API_KEY=${_MAPS_KEY}
+      - -t
+      - ${_IMAGE}
+      - .
+images:
+  - ${_IMAGE}
+substitutions:
+  _IMAGE: ""
+  _MAPS_KEY: ""
+options:
+  logging: CLOUD_LOGGING_ONLY

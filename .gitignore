@@ -8,3 +8,4 @@ coverage/
 .env.bak
 !.env.example
 demo/*.mp4
+server.js
