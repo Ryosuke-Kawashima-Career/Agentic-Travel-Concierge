@@ -1,6 +1,14 @@
 # Running Meridian Locally
 
-This guide explains how to set up, configure, and run **Meridian** (the multi-agent travel planner with Agent Swarm UI, interactive map/calendar, and Stripe Sandbox deposit checkout) on your local laptop.
+This guide explains how to set up, configure, and run the multi-agent travel planner with Agent Swarm UI, interactive map/calendar, and Stripe Sandbox deposit checkout on your local laptop.
+
+---
+
+## Demo
+
+![Meridian frontend: Travel Planner Chat on the left, Kyoto itinerary with flights and hotels on the right](demo/FrontUI.png)
+
+The frontend UI: the **Travel Planner Chat** on the left and the generated itinerary (flights, Expedia/Agoda hotels, deposit checkout) on the right. The top navigation switches between the **Itinerary**, **Agent Swarm**, **Map & Calendar** and **Checkout** views.
 
 ---
 
@@ -106,9 +114,9 @@ Copy the `whsec_...` signing secret printed by `stripe listen` into `STRIPE_WEBH
 
 ## 7. Useful Scripts
 
-| Command | Description |
-| :--- | :--- |
-| `npm run dev` | Starts the Express backend + Vite dev middleware on `http://localhost:3000` |
-| `npm run build` | Builds the client application into `dist/` |
-| `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
-| `npm start` | Starts `server.ts` directly |
+| Command           | Description                                                                   |
+| :---------------- | :---------------------------------------------------------------------------- |
+| `npm run dev`   | Starts the Express backend + Vite dev middleware on `http://localhost:3000` |
+| `npm run build` | Builds the client application into `dist/`                                  |
+| `npm run lint`  | Runs TypeScript type checking (`tsc --noEmit`)                              |
+| `npm start`     | Starts `server.ts` directly                                                 |
