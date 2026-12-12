@@ -1,0 +1,6 @@
+{
+  "name": "Meridian",
+  "description": "Multi-agent travel planner with live Agent Swarm UI, interactive route maps and calendars, Expedia and Agoda stays, and Stripe sandbox deposit checkout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
