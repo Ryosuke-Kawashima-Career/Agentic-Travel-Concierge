@@ -1,7 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
-import { Building2, Calendar, Clock, MapPin, Navigation, Plane } from 'lucide-react';
-import type { ActivityItem, TravelPlan } from '../types/travel.ts';
+import {
+  APIProvider,
+  AdvancedMarker,
+  InfoWindow,
+  Map as GoogleMap,
+  useMap,
+  useMapsLibrary,
+} from '@vis.gl/react-google-maps';
+import {
+  AlertCircle,
+  Building2,
+  Calendar,
+  Car,
+  Clock,
+  Footprints,
+  MapPin,
+  Navigation,
+  Plane,
+  Plus,
+  Search,
+  TrainFront,
+  X,
+} from 'lucide-react';
+import type { ActivityItem, HotelOption, TravelPlan } from '../types/travel.ts';
 import { formatFullDate, formatShortDate, formatUsd } from '../utils/format.ts';
 
 interface MapCalendarViewProps {
@@ -10,11 +31,387 @@ interface MapCalendarViewProps {
   onPromptFeedback: (prompt: string) => void;
 }
 
+type MapTravelMode = 'WALKING' | 'DRIVING' | 'TRANSIT';
+
+interface SelectedPinInfo {
+  id: string;
+  position: google.maps.LatLngLiteral;
+  kicker: string;
+  kickerColor: string;
+  title: string;
+  subtitle: string;
+  address?: string;
+  isSearchedPlace?: boolean;
+}
+
+interface RouteStats {
+  distanceText: string;
+  durationText: string;
+  mode: MapTravelMode;
+  source: 'routes_api' | 'direct_corridor';
+}
+
 const DAY_COLORS = ['#0369a1', '#0f766e', '#b45309', '#6d28d9', '#be123c'];
+const GOOGLE_MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+const MAP_ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+const MAPS_LIBRARIES: ('marker' | 'routes' | 'places')[] = ['marker', 'routes', 'places'];
 
 function getDayColor(dayNumber: number): string {
   return DAY_COLORS[(dayNumber - 1) % DAY_COLORS.length];
 }
+
+function formatDistanceMeters(meters: number): string {
+  if (!Number.isFinite(meters) || meters <= 0) return '';
+  if (meters >= 1000) {
+    return `${(meters / 1000).toFixed(1)} km`;
+  }
+  return `${Math.round(meters)} m`;
+}
+
+function formatDurationMillis(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const totalMins = Math.max(1, Math.round(ms / 60000));
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins} min`;
+}
+
+// Fits map viewport smoothly to active itinerary stops or pans to a focused stop
+const ViewportController: React.FC<{
+  boundsKey: string;
+  points: google.maps.LatLngLiteral[];
+  focusTarget: { key: string; lat: number; lng: number } | null;
+}> = ({ boundsKey, points, focusTarget }) => {
+  const map = useMap();
+  const coreLib = useMapsLibrary('core');
+  const lastBoundsKeyRef = useRef<string>('');
+  const lastFocusKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    if (!map || !coreLib || points.length === 0) return;
+    if (lastBoundsKeyRef.current === boundsKey) return;
+    lastBoundsKeyRef.current = boundsKey;
+
+    if (points.length === 1) {
+      map.panTo(points[0]);
+      map.setZoom(14);
+      return;
+    }
+
+    const bounds = new coreLib.LatLngBounds();
+    for (const pt of points) {
+      bounds.extend(pt);
+    }
+    map.fitBounds(bounds, { top: 56, right: 56, bottom: 56, left: 56 });
+  }, [map, coreLib, boundsKey, points]);
+
+  useEffect(() => {
+    if (!map || !focusTarget) return;
+    if (lastFocusKeyRef.current === focusTarget.key) return;
+    lastFocusKeyRef.current = focusTarget.key;
+
+    map.panTo({ lat: focusTarget.lat, lng: focusTarget.lng });
+    const currentZoom = map.getZoom() ?? 12;
+    if (currentZoom < 14) {
+      map.setZoom(14);
+    }
+  }, [map, focusTarget]);
+
+  return null;
+};
+
+// Modern Routes API renderer using Route.computeRoutes (never legacy DirectionsService)
+// Uses primitive dependencies, useRef for imperative polylines, and latched in-flight request protection.
+const ItineraryRoutesOverlay: React.FC<{
+  selectedDay: number | 'all';
+  travelMode: MapTravelMode;
+  hotelLat: number | null;
+  hotelLng: number | null;
+  dayStopSeriesKey: string;
+  daySegments: { dayNumber: number; color: string; path: google.maps.LatLngLiteral[] }[];
+  onStatsChange: (stats: RouteStats | null) => void;
+  onRouteError: (msg: string | null) => void;
+}> = ({
+  selectedDay,
+  travelMode,
+  hotelLat,
+  hotelLng,
+  dayStopSeriesKey,
+  daySegments,
+  onStatsChange,
+  onRouteError,
+}) => {
+  const map = useMap();
+  const routesLib = useMapsLibrary('routes');
+  const mapsLib = useMapsLibrary('maps');
+
+  const polylinesRef = useRef<google.maps.Polyline[]>([]);
+  const lastFetchedKeyRef = useRef<string | null>(null);
+  const inFlightRef = useRef<{
+    key: string;
+    promise: ReturnType<typeof google.maps.routes.Route.computeRoutes>;
+  } | null>(null);
+
+  const onStatsChangeRef = useRef(onStatsChange);
+  const onRouteErrorRef = useRef(onRouteError);
+  const daySegmentsRef = useRef(daySegments);
+  onStatsChangeRef.current = onStatsChange;
+  onRouteErrorRef.current = onRouteError;
+  daySegmentsRef.current = daySegments;
+
+  const isSingleDay = selectedDay !== 'all';
+  const requestKey = `${selectedDay}|${travelMode}|${hotelLat ?? 'none'},${hotelLng ?? 'none'}|${dayStopSeriesKey}`;
+
+  useEffect(() => {
+    if (!map || !mapsLib) return;
+
+    const clearOverlays = () => {
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      polylinesRef.current = [];
+    };
+
+    const drawDirectCorridors = (segments: typeof daySegments) => {
+      clearOverlays();
+      const created: google.maps.Polyline[] = [];
+      for (const seg of segments) {
+        if (seg.path.length < 2) continue;
+        const line = new mapsLib.Polyline({
+          path: seg.path,
+          geodesic: true,
+          strokeColor: seg.color,
+          strokeOpacity: 0.78,
+          strokeWeight: 3,
+          map,
+        });
+        created.push(line);
+      }
+      polylinesRef.current = created;
+    };
+
+    // Multi-day overview draws clean color-coded corridor polylines per day
+    if (!isSingleDay) {
+      lastFetchedKeyRef.current = requestKey;
+      onStatsChangeRef.current(null);
+      onRouteErrorRef.current(null);
+      drawDirectCorridors(daySegmentsRef.current);
+      return;
+    }
+
+    const activeSegment = daySegmentsRef.current[0];
+    if (!activeSegment || activeSegment.path.length < 2) {
+      clearOverlays();
+      onStatsChangeRef.current(null);
+      onRouteErrorRef.current(null);
+      return;
+    }
+
+    // If Routes library isn't ready yet, render direct corridor until available
+    if (!routesLib) {
+      drawDirectCorridors([activeSegment]);
+      return;
+    }
+
+    if (lastFetchedKeyRef.current === requestKey) {
+      polylinesRef.current.forEach((p) => {
+        if (p.getMap() !== map) p.setMap(map);
+      });
+      return;
+    }
+
+    let cancelled = false;
+    const pathPts = activeSegment.path;
+    const origin = pathPts[0];
+    const destination = pathPts[pathPts.length - 1];
+    // Note: TRANSIT in Routes API does not support intermediate waypoints;
+    // for WALKING / DRIVING include all intermediate daily stops.
+    const intermediates =
+      travelMode === 'TRANSIT'
+        ? []
+        : pathPts.slice(1, -1).map((pt) => ({ location: pt }));
+
+    let activePromise: ReturnType<typeof google.maps.routes.Route.computeRoutes>;
+    if (inFlightRef.current?.key === requestKey) {
+      activePromise = inFlightRef.current.promise;
+    } else {
+      clearOverlays();
+      lastFetchedKeyRef.current = null;
+      onRouteErrorRef.current(null);
+
+      // Uses Google Maps JavaScript SDK Routes library (Route.computeRoutes)
+      // https://developers.google.com/maps/documentation/javascript/routes?utm_campaign=gmp_mcp_codeassist_v1_aistudio
+      const request: google.maps.routes.ComputeRoutesRequest = {
+        origin,
+        destination,
+        ...(intermediates.length > 0 ? { intermediates } : {}),
+        travelMode: travelMode as google.maps.TravelModeString,
+        fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
+      };
+
+      activePromise = routesLib.Route.computeRoutes(request);
+      inFlightRef.current = { key: requestKey, promise: activePromise };
+    }
+
+    activePromise
+      .then((result) => {
+        if (cancelled) return;
+        if (inFlightRef.current?.key === requestKey) {
+          inFlightRef.current = null;
+        }
+        lastFetchedKeyRef.current = requestKey;
+
+        const route = result?.routes?.[0];
+        if (!route) {
+          drawDirectCorridors([activeSegment]);
+          onStatsChangeRef.current({
+            distanceText: '',
+            durationText: '',
+            mode: travelMode,
+            source: 'direct_corridor',
+          });
+          return;
+        }
+
+        const newPolylines = route.createPolylines();
+        newPolylines.forEach((polyline: google.maps.Polyline) => {
+          polyline.setOptions({
+            strokeColor: activeSegment.color,
+            strokeOpacity: 0.9,
+            strokeWeight: 4,
+          });
+          polyline.setMap(map);
+        });
+        polylinesRef.current = newPolylines;
+
+        const distMeters = typeof route.distanceMeters === 'number' ? route.distanceMeters : 0;
+        const durMs = typeof route.durationMillis === 'number' ? route.durationMillis : 0;
+        onStatsChangeRef.current({
+          distanceText: formatDistanceMeters(distMeters),
+          durationText: formatDurationMillis(durMs),
+          mode: travelMode,
+          source: 'routes_api',
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        if (inFlightRef.current?.key === requestKey) {
+          inFlightRef.current = null;
+        }
+        // Latch request key to prevent infinite retry loops
+        lastFetchedKeyRef.current = requestKey;
+        drawDirectCorridors([activeSegment]);
+        onStatsChangeRef.current(null);
+        onRouteErrorRef.current(
+          'Unable to compute live route directions for this mode. Showing direct corridor path.'
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [map, mapsLib, routesLib, isSingleDay, requestKey, travelMode]);
+
+  useEffect(() => {
+    return () => {
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      polylinesRef.current = [];
+    };
+  }, []);
+
+  return null;
+};
+
+// Imperatively mounted Places API (New) PlaceAutocompleteElement (per CF8)
+const PlaceExplorerControl: React.FC<{
+  destinationHint: string;
+  onSelectPlace: (place: {
+    id: string;
+    name: string;
+    address: string;
+    position: google.maps.LatLngLiteral;
+  }) => void;
+}> = ({ destinationHint, onSelectPlace }) => {
+  const map = useMap();
+  const placesLib = useMapsLibrary('places');
+  const containerRef = useRef<HTMLDivElement>(null);
+  const onSelectPlaceRef = useRef(onSelectPlace);
+  onSelectPlaceRef.current = onSelectPlace;
+
+  useEffect(() => {
+    if (!map || !placesLib || !containerRef.current) return;
+
+    // Imperative instantiation of modern PlaceAutocompleteElement (Places API New)
+    // https://developers.google.com/maps/documentation/javascript/place-autocomplete-new?utm_campaign=gmp_mcp_codeassist_v1_aistudio
+    const autocomplete = new placesLib.PlaceAutocompleteElement();
+    containerRef.current.innerHTML = '';
+    containerRef.current.appendChild(autocomplete);
+
+    const syncBounds = () => {
+      const bounds = map.getBounds();
+      if (bounds) {
+        autocomplete.locationBias = bounds.toJSON();
+      }
+    };
+
+    syncBounds();
+    const boundsListener = map.addListener('idle', syncBounds);
+
+    const handlePlaceSelect = (rawEvent: Event) => {
+      const event = rawEvent as google.maps.places.PlacePredictionSelectEvent;
+      if (!event.placePrediction) return;
+      const place = event.placePrediction.toPlace();
+      void place
+        .fetchFields({
+          fields: ['id', 'displayName', 'formattedAddress', 'location', 'viewport'],
+        })
+        .then(() => {
+          if (place.viewport) {
+            map.fitBounds(place.viewport);
+          } else if (place.location) {
+            map.panTo(place.location);
+            map.setZoom(15);
+          }
+          if (place.location) {
+            onSelectPlaceRef.current({
+              id: place.id || `place-${Date.now()}`,
+              name: place.displayName || 'Selected Place',
+              address: place.formattedAddress || destinationHint,
+              position: {
+                lat: place.location.lat(),
+                lng: place.location.lng(),
+              },
+            });
+          }
+        })
+        .catch(() => {
+          // Non-fatal: user can try another selection
+        });
+    };
+
+    autocomplete.addEventListener('gmp-select', handlePlaceSelect);
+
+    return () => {
+      google.maps.event.removeListener(boundsListener);
+      autocomplete.removeEventListener('gmp-select', handlePlaceSelect);
+      if (containerRef.current) {
+        containerRef.current.innerHTML = '';
+      }
+    };
+  }, [map, placesLib, destinationHint]);
+
+  return (
+    <div className="px-5 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex items-center gap-2 text-xs text-slate-600 shrink-0">
+        <Search className="w-3.5 h-3.5 text-slate-500" />
+        <span className="font-medium text-slate-800">Explore {destinationHint}</span>
+        <span className="hidden md:inline text-slate-500">
+          · Search verified places on Google Maps to add to your trip
+        </span>
+      </div>
+      <div ref={containerRef} className="w-full sm:w-80 min-h-[40px]" />
+    </div>
+  );
+};
 
 export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
   plan,
@@ -22,19 +419,29 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
   onPromptFeedback,
 }) => {
   const [selectedDay, setSelectedDay] = useState<number | 'all'>(initialDayFilter);
+  const [travelMode, setTravelMode] = useState<MapTravelMode>('WALKING');
   const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
-  const [tileWarning, setTileWarning] = useState(false);
-
-  const mapContainerRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
-  const markerMapRef = useRef<Map<string, L.Marker>>(new Map());
+  const [focusTarget, setFocusTarget] = useState<{
+    key: string;
+    lat: number;
+    lng: number;
+  } | null>(null);
+  const [activePin, setActivePin] = useState<SelectedPinInfo | null>(null);
+  const [searchedPlace, setSearchedPlace] = useState<{
+    id: string;
+    name: string;
+    address: string;
+    position: google.maps.LatLngLiteral;
+  } | null>(null);
+  const [routeStats, setRouteStats] = useState<RouteStats | null>(null);
+  const [routeError, setRouteError] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedDay(initialDayFilter);
+    setActivePin(null);
   }, [initialDayFilter]);
 
-  const selectedHotel = useMemo(
+  const selectedHotel: HotelOption | undefined = useMemo(
     () => plan.hotels.find((h) => h.selected) || plan.hotels[0],
     [plan.hotels]
   );
@@ -54,203 +461,94 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
       );
   }, [plan.activities, selectedDay]);
 
-  // Initialize Leaflet map once
-  useEffect(() => {
-    if (!mapContainerRef.current || mapRef.current) return;
-
-    const initialCenter: [number, number] = selectedHotel
-      ? [selectedHotel.coords.lat, selectedHotel.coords.lng]
-      : [35.0088, 135.7681];
-
-    const map = L.map(mapContainerRef.current, {
-      center: initialCenter,
-      zoom: 12,
-      zoomControl: true,
-      scrollWheelZoom: false,
-    });
-
-    const tiles = L.tileLayer(
-      'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-      {
-        attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-        subdomains: 'abcd',
-        maxZoom: 19,
-      }
-    );
-
-    tiles.on('tileerror', () => {
-      setTileWarning(true);
-    });
-    tiles.addTo(map);
-
-    layerGroupRef.current = L.layerGroup().addTo(map);
-    mapRef.current = map;
-
-    return () => {
-      map.remove();
-      mapRef.current = null;
-      layerGroupRef.current = null;
-      markerMapRef.current.clear();
-    };
-  }, []);
-
-  // Re-plot markers & polylines whenever plan or day filter changes
-  useEffect(() => {
-    const map = mapRef.current;
-    const group = layerGroupRef.current;
-    if (!map || !group) return;
-
-    group.clearLayers();
-    markerMapRef.current.clear();
-
-    const boundsPoints: [number, number][] = [];
-
-    // Plot Selected Hotel Pin
+  const defaultCenter: google.maps.LatLngLiteral = useMemo(() => {
     if (selectedHotel) {
-      const hotelIcon = L.divIcon({
-        className: 'meridian-map-pin',
-        html: `<div style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:#0f172a;color:#ffffff;font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:12px;border:2px solid #ffffff;box-shadow:0 4px 12px rgba(15,23,42,0.28);">H</div>`,
-        iconSize: [30, 30],
-        iconAnchor: [15, 15],
-      });
-
-      const buildPopupContent = (kicker: string, kickerColor: string, heading: string, subline: string) => {
-        const container = document.createElement('div');
-        container.style.minWidth = '195px';
-
-        const kickerEl = document.createElement('div');
-        kickerEl.style.fontSize = '11px';
-        kickerEl.style.color = kickerColor;
-        kickerEl.style.fontWeight = '600';
-        kickerEl.textContent = kicker;
-
-        const headingEl = document.createElement('div');
-        headingEl.style.fontSize = '13px';
-        headingEl.style.fontWeight = '700';
-        headingEl.style.color = '#0f172a';
-        headingEl.style.marginTop = '2px';
-        headingEl.textContent = heading;
-
-        const subEl = document.createElement('div');
-        subEl.style.fontSize = '11px';
-        subEl.style.color = '#475569';
-        subEl.style.marginTop = '3px';
-        subEl.textContent = subline;
-
-        container.appendChild(kickerEl);
-        container.appendChild(headingEl);
-        container.appendChild(subEl);
-        return container;
-      };
-
-      const hotelMarker = L.marker([selectedHotel.coords.lat, selectedHotel.coords.lng], {
-        icon: hotelIcon,
-      }).bindPopup(
-        buildPopupContent(
-          `${selectedHotel.partner} Hotel · Base Stay`,
-          '#64748b',
-          selectedHotel.name,
-          selectedHotel.neighborhood
-        )
-      );
-
-      hotelMarker.addTo(group);
-      markerMapRef.current.set(`hotel-${selectedHotel.id}`, hotelMarker);
-      boundsPoints.push([selectedHotel.coords.lat, selectedHotel.coords.lng]);
+      return { lat: selectedHotel.coords.lat, lng: selectedHotel.coords.lng };
     }
+    if (visibleActivities[0]) {
+      return { lat: visibleActivities[0].coords.lat, lng: visibleActivities[0].coords.lng };
+    }
+    return { lat: 35.0088, lng: 135.7681 };
+  }, [selectedHotel, visibleActivities]);
 
-    // Group activities by day to draw per-day route lines
-    const byDay = new Map<number, ActivityItem[]>();
+  // Build day route segments using plain Record (never new Map() in files importing GoogleMap)
+  const { daySegments, dayStopSeriesKey, allBoundsPoints, boundsKey } = useMemo(() => {
+    const grouped: Record<number, ActivityItem[]> = {};
     for (const act of visibleActivities) {
-      const arr = byDay.get(act.dayNumber) || [];
-      arr.push(act);
-      byDay.set(act.dayNumber, arr);
+      if (!grouped[act.dayNumber]) grouped[act.dayNumber] = [];
+      grouped[act.dayNumber].push(act);
     }
 
-    let globalStopIndex = 1;
-    for (const [dayNum, acts] of byDay.entries()) {
-      const dayColor = getDayColor(dayNum);
-      const pathCoords: [number, number][] = [];
+    const dayNumbers = Object.keys(grouped)
+      .map(Number)
+      .sort((a, b) => a - b);
 
+    const segments: { dayNumber: number; color: string; path: google.maps.LatLngLiteral[] }[] = [];
+    const pts: google.maps.LatLngLiteral[] = [];
+
+    if (selectedHotel) {
+      pts.push({ lat: selectedHotel.coords.lat, lng: selectedHotel.coords.lng });
+    }
+
+    for (const dayNum of dayNumbers) {
+      const path: google.maps.LatLngLiteral[] = [];
       if (selectedHotel) {
-        pathCoords.push([selectedHotel.coords.lat, selectedHotel.coords.lng]);
+        path.push({ lat: selectedHotel.coords.lat, lng: selectedHotel.coords.lng });
       }
-
-      for (const act of acts) {
-        const stopNum = globalStopIndex++;
-        const coord: [number, number] = [act.coords.lat, act.coords.lng];
-        pathCoords.push(coord);
-        boundsPoints.push(coord);
-
-        const pinIcon = L.divIcon({
-          className: 'meridian-map-pin',
-          html: `<div style="display:flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:999px;background:${dayColor};color:#ffffff;font-family:'JetBrains Mono',monospace;font-weight:600;font-size:11px;border:2px solid #ffffff;box-shadow:0 3px 10px rgba(15,23,42,0.22);">${stopNum}</div>`,
-          iconSize: [26, 26],
-          iconAnchor: [13, 13],
-        });
-
-        const popupEl = document.createElement('div');
-        popupEl.style.minWidth = '200px';
-        const metaEl = document.createElement('div');
-        metaEl.style.fontSize = '11px';
-        metaEl.style.color = dayColor;
-        metaEl.style.fontWeight = '600';
-        metaEl.textContent = `Day ${act.dayNumber} · ${act.startTime}–${act.endTime}`;
-        const titleEl = document.createElement('div');
-        titleEl.style.fontSize = '13px';
-        titleEl.style.fontWeight = '700';
-        titleEl.style.color = '#0f172a';
-        titleEl.style.marginTop = '2px';
-        titleEl.textContent = act.title;
-        const locEl = document.createElement('div');
-        locEl.style.fontSize = '11px';
-        locEl.style.color = '#475569';
-        locEl.style.marginTop = '3px';
-        locEl.textContent = `${act.location} · ${act.provider}`;
-        popupEl.appendChild(metaEl);
-        popupEl.appendChild(titleEl);
-        popupEl.appendChild(locEl);
-
-        const marker = L.marker(coord, { icon: pinIcon }).bindPopup(popupEl);
-
-        marker.on('click', () => setFocusedItemId(act.id));
-        marker.addTo(group);
-        markerMapRef.current.set(act.id, marker);
+      for (const act of grouped[dayNum]) {
+        const pt = { lat: act.coords.lat, lng: act.coords.lng };
+        path.push(pt);
+        pts.push(pt);
       }
-
-      if (pathCoords.length > 1) {
-        L.polyline(pathCoords, {
-          color: dayColor,
-          weight: 2.5,
-          opacity: 0.72,
-          dashArray: '6 6',
-        }).addTo(group);
-      }
+      segments.push({
+        dayNumber: dayNum,
+        color: getDayColor(dayNum),
+        path,
+      });
     }
 
-    if (boundsPoints.length > 0) {
-      const bounds = L.latLngBounds(boundsPoints);
-      map.fitBounds(bounds, { padding: [44, 44], maxZoom: 14 });
-    }
+    const seriesKey = segments
+      .map((s) => `${s.dayNumber}:${s.path.map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`).join(';')}`)
+      .join('|');
 
-    // Ensure proper tile sizing after tab transitions
-    const resizeTimer = setTimeout(() => {
-      map.invalidateSize();
-    }, 120);
+    const bKey = `${plan.id}|${selectedDay}|${seriesKey}`;
 
-    return () => clearTimeout(resizeTimer);
-  }, [plan, selectedHotel, visibleActivities]);
+    return {
+      daySegments: segments,
+      dayStopSeriesKey: seriesKey,
+      allBoundsPoints: pts,
+      boundsKey: bKey,
+    };
+  }, [plan.id, selectedDay, selectedHotel, visibleActivities]);
 
-  const handleFocusLocation = (id: string, lat: number, lng: number) => {
-    setFocusedItemId(id);
-    const map = mapRef.current;
-    const marker = markerMapRef.current.get(id);
-    if (map) {
-      map.flyTo([lat, lng], 14, { duration: 0.55 });
-    }
-    if (marker) {
-      marker.openPopup();
-    }
+  const handleFocusActivity = (act: ActivityItem) => {
+    const pos = { lat: act.coords.lat, lng: act.coords.lng };
+    setFocusedItemId(act.id);
+    setFocusTarget({ key: `${act.id}-${Date.now()}`, lat: pos.lat, lng: pos.lng });
+    setActivePin({
+      id: act.id,
+      position: pos,
+      kicker: `Day ${act.dayNumber} · ${act.startTime}–${act.endTime}`,
+      kickerColor: getDayColor(act.dayNumber),
+      title: act.title,
+      subtitle: `${act.location} · ${act.provider}`,
+    });
+  };
+
+  const handleFocusHotel = () => {
+    if (!selectedHotel) return;
+    const pos = { lat: selectedHotel.coords.lat, lng: selectedHotel.coords.lng };
+    setFocusedItemId(`hotel-${selectedHotel.id}`);
+    setFocusTarget({ key: `hotel-${selectedHotel.id}-${Date.now()}`, lat: pos.lat, lng: pos.lng });
+    setActivePin({
+      id: `hotel-${selectedHotel.id}`,
+      position: pos,
+      kicker: `${selectedHotel.partner} Hotel · Base Stay`,
+      kickerColor: '#475569',
+      title: selectedHotel.name,
+      subtitle: selectedHotel.neighborhood,
+      address: selectedHotel.address,
+    });
   };
 
   const visibleDays = plan.days.filter((d) =>
@@ -269,14 +567,17 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
             Interactive Map & Travel Calendar
           </h1>
           <p className="text-sm text-slate-600 mt-1 max-w-2xl">
-            Explore daily transit corridors between your hotel, airport arrival, and scheduled experiences. Click any calendar event to center it on the map.
+            Explore your hotel base, daily route paths, and verified places on Google Maps. Select a single day to compute walking, transit, or driving travel times.
           </p>
         </div>
 
         <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto self-start lg:self-auto">
           <button
             type="button"
-            onClick={() => setSelectedDay('all')}
+            onClick={() => {
+              setSelectedDay('all');
+              setActivePin(null);
+            }}
             className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               selectedDay === 'all'
                 ? 'bg-white text-slate-900 shadow-xs'
@@ -289,7 +590,10 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
             <button
               key={day.dayNumber}
               type="button"
-              onClick={() => setSelectedDay(day.dayNumber)}
+              onClick={() => {
+                setSelectedDay(day.dayNumber);
+                setActivePin(null);
+              }}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 selectedDay === day.dayNumber
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -302,41 +606,258 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
         </div>
       </div>
 
-      {/* Interactive Map Card */}
+      {/* Interactive Google Maps Card */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <Navigation className="w-4 h-4 text-sky-700" />
             <span>Itinerary Route Map</span>
+            {routeStats && routeStats.source === 'routes_api' && routeStats.durationText && (
+              <span className="text-xs font-normal text-slate-500 font-mono tabular-nums ml-1">
+                · {routeStats.durationText} ({routeStats.distanceText})
+              </span>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="inline-flex items-center justify-center w-4 h-4 rounded bg-slate-900 text-white text-[10px] font-bold">
-                H
-              </span>
-              Base Stay ({selectedHotel?.partner})
-            </span>
-            {plan.days.map((d) => (
-              <span key={d.dayNumber} className="inline-flex items-center gap-1.5">
-                <span
-                  className="w-2.5 h-2.5 rounded-full"
-                  style={{ backgroundColor: getDayColor(d.dayNumber) }}
-                />
-                Day {d.dayNumber}
-              </span>
-            ))}
+          <div className="flex flex-wrap items-center gap-3">
+            {selectedDay !== 'all' ? (
+              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: 'WALKING', label: 'Walk', icon: Footprints },
+                    { id: 'TRANSIT', label: 'Transit', icon: TrainFront },
+                    { id: 'DRIVING', label: 'Drive', icon: Car },
+                  ] as const
+                ).map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTravelMode(id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      travelMode === id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex items-center justify-center w-4 h-4 rounded bg-slate-900 text-white text-[10px] font-bold">
+                    H
+                  </span>
+                  Base Stay
+                </span>
+                {plan.days.map((d) => (
+                  <span key={d.dayNumber} className="inline-flex items-center gap-1.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full"
+                      style={{ backgroundColor: getDayColor(d.dayNumber) }}
+                    />
+                    Day {d.dayNumber}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="relative h-[380px] w-full">
-          <div ref={mapContainerRef} className="h-full w-full" />
-          {tileWarning && (
-            <div className="absolute bottom-3 left-3 z-[400] bg-white/95 border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-slate-600 shadow-xs">
-              Displaying route coordinates & markers (offline map canvas fallback)
+        {!GOOGLE_MAPS_API_KEY ? (
+          <div className="p-8 bg-slate-50 text-center space-y-2">
+            <AlertCircle className="w-6 h-6 text-amber-600 mx-auto" />
+            <div className="text-sm font-semibold text-slate-900">
+              Google Maps API key is not configured
             </div>
-          )}
-        </div>
+            <p className="text-xs text-slate-600 max-w-md mx-auto">
+              Add <span className="font-mono">VITE_GOOGLE_MAPS_API_KEY</span> to your environment configuration and restart the server to load the interactive Google Map.
+            </p>
+          </div>
+        ) : (
+          <APIProvider
+            apiKey={GOOGLE_MAPS_API_KEY}
+            libraries={MAPS_LIBRARIES}
+            language="en"
+          >
+            <PlaceExplorerControl
+              destinationHint={plan.destination}
+              onSelectPlace={(place) => {
+                setSearchedPlace(place);
+                setActivePin({
+                  id: place.id,
+                  position: place.position,
+                  kicker: 'Verified Place on Google Maps',
+                  kickerColor: '#0369a1',
+                  title: place.name,
+                  subtitle: place.address,
+                  isSearchedPlace: true,
+                });
+              }}
+            />
+
+            {/* Explicit sized container required for Google Map rendering (CF2) */}
+            <div className="relative h-[420px] w-full">
+              <GoogleMap
+                className="w-full h-full"
+                defaultCenter={defaultCenter}
+                defaultZoom={12}
+                mapId="DEMO_MAP_ID"
+                gestureHandling="greedy"
+                mapTypeControl={false}
+                streetViewControl={true}
+                fullscreenControl={true}
+                internalUsageAttributionIds={MAP_ATTRIBUTION_IDS}
+                onClick={() => setActivePin(null)}
+              >
+                <ViewportController
+                  boundsKey={boundsKey}
+                  points={allBoundsPoints}
+                  focusTarget={focusTarget}
+                />
+
+                <ItineraryRoutesOverlay
+                  selectedDay={selectedDay}
+                  travelMode={travelMode}
+                  hotelLat={selectedHotel ? selectedHotel.coords.lat : null}
+                  hotelLng={selectedHotel ? selectedHotel.coords.lng : null}
+                  dayStopSeriesKey={dayStopSeriesKey}
+                  daySegments={daySegments}
+                  onStatsChange={setRouteStats}
+                  onRouteError={setRouteError}
+                />
+
+                {/* Base Stay Hotel AdvancedMarker */}
+                {selectedHotel && (
+                  <AdvancedMarker
+                    position={{
+                      lat: selectedHotel.coords.lat,
+                      lng: selectedHotel.coords.lng,
+                    }}
+                    title={selectedHotel.name}
+                    zIndex={20}
+                    onClick={handleFocusHotel}
+                  >
+                    <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-slate-900 text-white font-bold text-xs border-2 border-white shadow-md cursor-pointer">
+                      H
+                    </div>
+                  </AdvancedMarker>
+                )}
+
+                {/* Numbered Daily Activity AdvancedMarkers */}
+                {visibleActivities.map((act, index) => {
+                  const color = getDayColor(act.dayNumber);
+                  const isFocused = focusedItemId === act.id;
+                  return (
+                    <AdvancedMarker
+                      key={act.id}
+                      position={{ lat: act.coords.lat, lng: act.coords.lng }}
+                      title={act.title}
+                      zIndex={isFocused ? 30 : 10 + index}
+                      onClick={() => handleFocusActivity(act)}
+                    >
+                      <div
+                        className={`flex items-center justify-center w-7 h-7 rounded-full text-white font-mono font-semibold text-xs border-2 border-white shadow-md transition-transform cursor-pointer ${
+                          isFocused ? 'scale-125' : 'hover:scale-110'
+                        }`}
+                        style={{ backgroundColor: color }}
+                      >
+                        {index + 1}
+                      </div>
+                    </AdvancedMarker>
+                  );
+                })}
+
+                {/* User-Searched Verified Google Place AdvancedMarker */}
+                {searchedPlace && (
+                  <AdvancedMarker
+                    position={searchedPlace.position}
+                    title={searchedPlace.name}
+                    zIndex={35}
+                    onClick={() =>
+                      setActivePin({
+                        id: searchedPlace.id,
+                        position: searchedPlace.position,
+                        kicker: 'Verified Place on Google Maps',
+                        kickerColor: '#0369a1',
+                        title: searchedPlace.name,
+                        subtitle: searchedPlace.address,
+                        isSearchedPlace: true,
+                      })
+                    }
+                  >
+                    <div className="flex items-center justify-center w-8 h-8 rounded-full bg-sky-700 text-white border-2 border-white shadow-lg cursor-pointer">
+                      <MapPin className="w-4 h-4" />
+                    </div>
+                  </AdvancedMarker>
+                )}
+
+                {/* InfoWindow for Selected Pin */}
+                {activePin && (
+                  <InfoWindow
+                    position={activePin.position}
+                    maxWidth={260}
+                    onCloseClick={() => setActivePin(null)}
+                  >
+                    <div className="p-0.5 space-y-1.5 text-slate-900">
+                      <div
+                        className="text-[11px] font-semibold"
+                        style={{ color: activePin.kickerColor }}
+                      >
+                        {activePin.kicker}
+                      </div>
+                      <div className="text-sm font-semibold leading-snug">
+                        {activePin.title}
+                      </div>
+                      <div className="text-xs text-slate-600">{activePin.subtitle}</div>
+                      {activePin.address && (
+                        <div className="text-[11px] text-slate-500">{activePin.address}</div>
+                      )}
+                      {activePin.isSearchedPlace && (
+                        <div className="pt-1.5 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onPromptFeedback(
+                                `Add "${activePin.title}" (${activePin.subtitle}) into my ${plan.destination} itinerary on Day ${
+                                  selectedDay === 'all' ? 2 : selectedDay
+                                }`
+                              );
+                              setActivePin(null);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            Add to itinerary
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchedPlace(null);
+                              setActivePin(null);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                            Clear
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </InfoWindow>
+                )}
+              </GoogleMap>
+
+              {routeError && (
+                <div className="absolute bottom-3 left-3 z-10 bg-white/95 border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-slate-700 shadow-xs">
+                  {routeError}
+                </div>
+              )}
+            </div>
+          </APIProvider>
+        )}
 
         {/* Flight & Hotel Coordinate Anchor Bar */}
         <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/70 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
@@ -356,13 +877,7 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
           {selectedHotel && (
             <button
               type="button"
-              onClick={() =>
-                handleFocusLocation(
-                  `hotel-${selectedHotel.id}`,
-                  selectedHotel.coords.lat,
-                  selectedHotel.coords.lng
-                )
-              }
+              onClick={handleFocusHotel}
               className="inline-flex items-center gap-1.5 text-sky-700 hover:text-sky-900 font-medium cursor-pointer self-start md:self-auto"
             >
               <Building2 className="w-3.5 h-3.5" />
@@ -383,7 +898,7 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
             </h2>
           </div>
           <span className="text-xs text-slate-500">
-            Click any scheduled block to locate it on the route map
+            Click any scheduled block to center it on Google Maps
           </span>
         </div>
 
@@ -410,17 +925,28 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
                     <h3 className="text-base font-semibold text-slate-900 mt-1">{day.title}</h3>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onPromptFeedback(
-                        `Adjust the timing on Day ${day.dayNumber} (${formatShortDate(day.date)}) so mornings start after 09:30`
-                      )
-                    }
-                    className="text-xs font-medium text-sky-700 hover:text-sky-900 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Adjust times
-                  </button>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {selectedDay === 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDay(day.dayNumber)}
+                        className="text-xs font-medium text-slate-600 hover:text-slate-950 whitespace-nowrap cursor-pointer"
+                      >
+                        Route Day {day.dayNumber}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onPromptFeedback(
+                          `Adjust the timing on Day ${day.dayNumber} (${formatShortDate(day.date)}) so mornings start after 09:30`
+                        )
+                      }
+                      className="text-xs font-medium text-sky-700 hover:text-sky-900 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Adjust times
+                    </button>
+                  </div>
                 </div>
 
                 {/* Flight arrival / check-in anchor on Day 1 */}
@@ -446,7 +972,7 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
                 <div className="space-y-2.5">
                   {dayActs.length === 0 ? (
                     <div className="text-xs text-slate-500 py-3">
-                      Open leisure day. Use the chat to add an experience or dining reservation.
+                      Open leisure day. Use the chat or map search to add an experience.
                     </div>
                   ) : (
                     dayActs.map((act) => {
@@ -455,9 +981,7 @@ export const MapCalendarView: React.FC<MapCalendarViewProps> = ({
                         <button
                           key={act.id}
                           type="button"
-                          onClick={() =>
-                            handleFocusLocation(act.id, act.coords.lat, act.coords.lng)
-                          }
+                          onClick={() => handleFocusActivity(act)}
                           className={`w-full text-left p-3.5 rounded-lg border transition-colors cursor-pointer ${
                             isFocused
                               ? 'border-sky-600 bg-sky-50/40'
