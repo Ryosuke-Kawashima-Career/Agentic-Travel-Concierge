@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import Stripe from 'stripe';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -928,6 +928,15 @@ async function startServer() {
     try {
       const ai = getGeminiClient();
 
+      // Keep SSE connection alive across proxies while LLM generates structured plan
+      const keepAliveTimer = setInterval(() => {
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          // Ignore write errors if client disconnected
+        }
+      }, 8000);
+
       // Advance orchestrator -> dispatch subagents visually while Gemini executes
       const stageTimer1 = setTimeout(() => {
         updateStep('orchestrator', {
@@ -1000,21 +1009,83 @@ ${historySummary || 'None'}
 Latest User Message:
 ${message.trim()}`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: travelAgentResponseSchema,
+      // Resilient Gemini execution: fast high-availability primary model with
+      // exponential backoff retries and automatic failover on 503/429 spikes.
+      const modelCandidates: Array<{
+        model: string;
+        thinkingConfig?: { thinkingLevel: ThinkingLevel };
+      }> = [
+        { model: 'gemini-3.5-flash-lite' },
+        {
+          model: 'gemini-4-hydrogen',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
-      });
+      ];
 
-      clearTimeout(stageTimer1);
+      let responseText: string | undefined;
+      let lastError: unknown = null;
 
-      const rawText = response.text?.trim();
+      const isTransientError = (error: unknown): boolean => {
+        const msg = error instanceof Error ? error.message : String(error);
+        const status =
+          typeof error === 'object' && error !== null && 'status' in error
+            ? Number((error as { status?: unknown }).status)
+            : 0;
+        return (
+          status === 503 ||
+          status === 429 ||
+          status === 500 ||
+          status === 502 ||
+          status === 504 ||
+          /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|ETIMEDOUT|ECONNRESET/i.test(
+            msg
+          )
+        );
+      };
+
+      try {
+        outer: for (const candidate of modelCandidates) {
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const resGen = await ai.models.generateContent({
+                model: candidate.model,
+                contents: prompt,
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema: travelAgentResponseSchema,
+                  ...(candidate.thinkingConfig
+                    ? { thinkingConfig: candidate.thinkingConfig }
+                    : {}),
+                },
+              });
+              const text = resGen.text?.trim();
+              if (text) {
+                responseText = text;
+                break outer;
+              }
+              throw new Error('Model returned an empty response.');
+            } catch (callErr) {
+              lastError = callErr;
+              if (!isTransientError(callErr)) {
+                break outer;
+              }
+              if (attempt < 2) {
+                await new Promise((resolve) =>
+                  setTimeout(resolve, 700 * attempt)
+                );
+              }
+            }
+          }
+        }
+      } finally {
+        clearTimeout(stageTimer1);
+        clearInterval(keepAliveTimer);
+      }
+
+      const rawText = responseText;
       if (!rawText) {
-        throw new Error('Model returned an empty response.');
+        throw lastError || new Error('Model returned an empty response.');
       }
 
       const parsed = JSON.parse(rawText);
@@ -1236,7 +1307,15 @@ ${message.trim()}`;
       });
       res.end();
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'Unable to reach travel planning agents.';
+      let errMsg = err instanceof Error ? err.message : 'Unable to reach travel planning agents.';
+      try {
+        const parsedErr = JSON.parse(errMsg);
+        if (parsedErr?.error?.message) {
+          errMsg = String(parsedErr.error.message);
+        }
+      } catch {
+        // Keep plain-text error message
+      }
       liveRun.status = 'error';
       liveRun.completedAt = new Date().toISOString();
       liveRun.steps = liveRun.steps.map((s) =>
