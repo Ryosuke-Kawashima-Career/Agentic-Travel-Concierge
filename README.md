@@ -17,6 +17,7 @@ The frontend UI: the **Travel Planner Chat** on the left and the generated itine
 - **Node.js** `v20+` (recommended `v22+`) and **npm**
 - A **Google Gemini API key** (`GEMINI_API_KEY`)
 - A **Stripe Sandbox / Test account** (`STRIPE_PUBLIC_KEY` and `STRIPE_SECRET_KEY`)
+- A **Google Maps Platform browser API key** (`VITE_GOOGLE_MAPS_API_KEY`) with the Maps JavaScript, Routes and Places APIs enabled. Without it, the app still runs, but the **Map & Calendar** tab shows "Google Maps API key is not configured" instead of the map.
 - *(Optional)* **Stripe CLI** if you want to forward external Stripe webhook events directly to your local machine
 
 ---
@@ -52,7 +53,13 @@ STRIPE_EMAIL="your_test_email@example.com"
 
 # Optional: set this if forwarding webhooks with the Stripe CLI
 STRIPE_WEBHOOK_SECRET=""
+
+# Google Maps Platform browser API key (restrict to HTTP referrers such as
+# http://localhost:3000/* and to the Maps JavaScript, Routes and Places APIs)
+VITE_GOOGLE_MAPS_API_KEY="your_google_maps_browser_key"
 ```
+
+**Important:** `.env` is read only when the server starts. After any change, stop `npm run dev` with **Ctrl+C** and start it again.
 
 > **Note for India-registered Stripe accounts:** The checkout currently creates payments in `USD`. Under Indian RBI regulations, Stripe blocks `USD` / international cards on Indian **Individual** accounts (even in Test Mode). To test with `USD` and card `4242 4242 4242 4242`, use a Stripe Sandbox account registered in a supported region such as the **United States** or **Japan**, or switch your Indian test account to a registered business with export compliance enabled.
 
